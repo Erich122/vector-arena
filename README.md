@@ -2,6 +2,8 @@
 
 A real-time multiplayer top-down shooter that runs in the browser. The game server is written in plain Node.js with **zero dependencies**: no Express, no `ws` and no Socket.IO. The WebSocket protocol, the binary networking and the game simulation are all implemented from scratch.
 
+**▶ Play it live: [vector-arena-82l1.onrender.com](https://vector-arena-82l1.onrender.com)** · the free host sleeps when idle, so the first load can take ~50 s.
+
 ![Vector gameplay](docs/demo.gif)
 
 <table><tr>
