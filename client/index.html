@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Vector · Multiplayer Arena</title>
+  <meta name="description" content="Real-time multiplayer neon arena shooter with server-authoritative netcode.">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <canvas id="game"></canvas>
+
+  <main id="lobby">
+    <section class="panel">
+      <h1 class="logo">VECTOR</h1>
+      <p class="tagline">Real-time multiplayer arena</p>
+
+      <p id="invite" class="invite" hidden></p>
+
+      <label class="field">
+        <span>Callsign</span>
+        <input id="name" autocomplete="off" spellcheck="false" placeholder="Pilot">
+      </label>
+      <div class="field">
+        <span>Colour</span>
+        <div id="colors" class="swatches"></div>
+      </div>
+
+      <button id="quick" class="btn primary">Quick play</button>
+      <div class="row">
+        <button id="create" class="btn">Create private room</button>
+      </div>
+      <div class="row join">
+        <input id="code" maxlength="4" placeholder="CODE" autocomplete="off" spellcheck="false">
+        <button id="join" class="btn">Join room</button>
+      </div>
+      <p id="status" class="status"></p>
+      <p id="lobby-error" class="error" role="alert"></p>
+
+      <div class="controls">
+        <div><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> move</div>
+        <div><kbd>Mouse</kbd> aim · <kbd>Click</kbd> fire</div>
+        <div><kbd>Space</kbd> / <kbd>Right-click</kbd> dash</div>
+        <div><kbd>F3</kbd> net stats · <kbd>G</kbd> ghosts · <kbd>L</kbd> lag sim</div>
+      </div>
+    </section>
+  </main>
+
+  <div id="hud" hidden>
+    <div class="top-left">
+      <div class="room-tag">ROOM <b id="room-code">----</b></div>
+      <button id="copy-link" class="chip">Copy invite link</button>
+      <button id="leave" class="chip">Leave</button>
+    </div>
+
+    <div class="top-right">
+      <div id="board" class="board"></div>
+      <div id="feed" class="feed"></div>
+    </div>
+
+    <div class="bottom">
+      <div id="dash" class="dash" title="Dash (Space)"><span>DASH</span></div>
+      <div class="bars">
+        <div class="bar hp"><div id="hp-fill" class="fill"></div><span id="hp-text">100</span></div>
+        <div class="bar shield"><div id="shield-fill" class="fill"></div></div>
+      </div>
+      <div id="overdrive" class="overdrive" hidden>⚡ <span id="od-time">0</span>s</div>
+    </div>
+
+    <canvas id="minimap" width="180" height="180"></canvas>
+    <pre id="netstats" class="netstats" hidden></pre>
+    <div class="hint">F3 net stats · G server ghosts · L simulate lag · M mute</div>
+
+    <div id="death" class="death" hidden>
+      <h2>ELIMINATED</h2>
+      <p>by <b id="killer">—</b></p>
+      <p class="count">Respawning in <b id="respawn">3</b></p>
+    </div>
+    <div id="toast" class="toast"></div>
+  </div>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>

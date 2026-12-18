@@ -1,0 +1,598 @@
+// Game controller: lobby, input, client-side prediction + reconciliation,
+// entity interpolation, event playback and HUD.
+import {
+  TICK_RATE, DT, INTERP_DELAY_TICKS, COLORS, BTN, BULLET_LIFE, BULLET_SPEED, PLAYER_RADIUS,
+  BULLET_RADIUS, DASH_COOLDOWN, MAX_HP, MAX_SHIELD, PICKUP, NAME_MAX,
+} from '/shared/constants.js';
+import { PICKUPS } from '/shared/map.js';
+import { createPlayerState, copyMotion, stepPlayer, createBullet, bulletPos, firstWallHit, segmentCircle } from '/shared/sim.js';
+import { EVT, PFLAG } from '/shared/protocol.js';
+import { Net } from './net.js';
+import { Renderer } from './render.js';
+import { Sfx } from './audio.js';
+
+const TICK_MS = 1000 / TICK_RATE;
+const $ = (id) => document.getElementById(id);
+const net = new Net();
+const sfx = new Sfx();
+const renderer = new Renderer($('game'));
+const minimap = $('minimap').getContext('2d');
+const LAG_STEPS = [0, 100, 200, 300];
+
+const store = {
+  get(k, d) { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch { /* storage unavailable */ } },
+};
+
+const S = {
+  inGame: false,
+  seq: 0,
+  pending: [],
+  predicted: null,
+  prev: null,
+  offset: { x: 0, y: 0 },
+  renderPos: { x: 1200, y: 1200 },
+  aim: 0,
+  myAlive: false,
+  snapCamera: true,
+  localBullets: [],
+  remoteBullets: new Map(),
+  shipPos: new Map(),
+  events: [],
+  keys: new Set(),
+  mouse: { x: innerWidth / 2, y: innerHeight / 2, down: false },
+  dashQueued: false,
+  showStats: false,
+  showGhosts: false,
+  lagIdx: 0,
+  corrections: 0,
+  correctionRate: 0,
+  lastError: 0,
+  killerId: 0,
+  deathPos: null,
+  color: Number(store.get('vector.color', Math.floor(Math.random() * COLORS.length))) % COLORS.length,
+};
+
+// ---------------- lobby ----------------
+$('name').value = store.get('vector.name', '');
+$('name').maxLength = NAME_MAX;
+const swatches = $('colors');
+COLORS.forEach((c, i) => {
+  const b = document.createElement('button');
+  b.className = 'swatch';
+  b.style.setProperty('--c', c);
+  b.title = `Colour ${i + 1}`;
+  b.onclick = () => { S.color = i; store.set('vector.color', i); paintSwatches(); };
+  swatches.appendChild(b);
+});
+function paintSwatches() {
+  [...swatches.children].forEach((b, i) => b.classList.toggle('active', i === S.color));
+  document.documentElement.style.setProperty('--accent', COLORS[S.color]);
+}
+paintSwatches();
+
+const invited = new URLSearchParams(location.search).get('room');
+if (invited) {
+  $('code').value = invited.toUpperCase().slice(0, 4);
+  $('invite').textContent = `You were invited to room ${$('code').value}`;
+  $('invite').hidden = false;
+}
+
+$('quick').onclick = () => start('');
+$('create').onclick = () => start('+');
+$('join').onclick = () => {
+  const code = $('code').value.trim().toUpperCase();
+  if (code.length !== 4) { lobbyError('Room codes have 4 characters'); return; }
+  start(code);
+};
+$('code').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('join').click(); });
+$('name').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('quick').click(); });
+
+function lobbyError(msg) { $('lobby-error').textContent = msg; }
+
+function start(room) {
+  const name = $('name').value.trim() || 'Pilot';
+  store.set('vector.name', name);
+  sfx.unlock();
+  lobbyError('');
+  setLobbyBusy(true);
+  net.connect({ name, color: S.color, room });
+}
+
+function setLobbyBusy(busy) {
+  for (const id of ['quick', 'create', 'join']) $(id).disabled = busy;
+  $('status').textContent = busy ? 'Connecting…' : '';
+}
+
+net.on('welcome', (msg) => {
+  setLobbyBusy(false);
+  resetMatch();
+  S.inGame = true;
+  $('lobby').hidden = true;
+  $('hud').hidden = false;
+  $('room-code').textContent = msg.room;
+  history.replaceState(null, '', `?room=${msg.room}`);
+  toast(`Joined room ${msg.room}`, '#9fb4ff');
+});
+net.on('error', (message) => { lobbyError(message); });
+net.on('close', (reason) => {
+  setLobbyBusy(false);
+  if (S.inGame) lobbyError(reason);
+  else if (!$('lobby-error').textContent) lobbyError(reason);
+  leaveToLobby(false);
+});
+net.on('snapshot', onSnapshot);
+
+$('leave').onclick = () => leaveToLobby(true);
+$('copy-link').onclick = async () => {
+  const link = `${location.origin}/?room=${net.room}`;
+  try { await navigator.clipboard.writeText(link); toast('Invite link copied', '#9fb4ff'); }
+  catch { window.prompt('Copy this invite link:', link); }
+};
+
+function leaveToLobby(manual) {
+  if (manual) net.disconnect();
+  S.inGame = false;
+  $('hud').hidden = true;
+  $('lobby').hidden = false;
+  history.replaceState(null, '', '/');
+}
+
+function resetMatch() {
+  S.seq = 0; S.pending = []; S.predicted = null; S.prev = null; S.myAlive = false;
+  S.localBullets = []; S.remoteBullets.clear(); S.shipPos.clear(); S.events = [];
+  S.offset = { x: 0, y: 0 }; S.snapCamera = true; S.corrections = 0;
+  $('feed').innerHTML = '';
+}
+
+// ---------------- input ----------------
+const KEYMAP = {
+  KeyW: BTN.UP, ArrowUp: BTN.UP, KeyS: BTN.DOWN, ArrowDown: BTN.DOWN,
+  KeyA: BTN.LEFT, ArrowLeft: BTN.LEFT, KeyD: BTN.RIGHT, ArrowRight: BTN.RIGHT,
+};
+
+addEventListener('keydown', (e) => {
+  if (!S.inGame || e.target.tagName === 'INPUT') return;
+  if (KEYMAP[e.code] || e.code === 'Space') e.preventDefault();
+  S.keys.add(e.code);
+  if (e.repeat) return;
+  if (e.code === 'Space' || e.code === 'ShiftLeft' || e.code === 'ShiftRight') S.dashQueued = true;
+  if (e.code === 'F3') { e.preventDefault(); S.showStats = !S.showStats; $('netstats').hidden = !S.showStats; }
+  if (e.code === 'KeyG') { S.showGhosts = !S.showGhosts; toast(S.showGhosts ? 'Server ghosts ON' : 'Server ghosts OFF', '#ccc'); }
+  if (e.code === 'KeyL') {
+    S.lagIdx = (S.lagIdx + 1) % LAG_STEPS.length;
+    net.fakeLag = LAG_STEPS[S.lagIdx];
+    net.ping = 0; // re-measure from scratch
+    toast(net.fakeLag ? `Simulating +${net.fakeLag} ms latency` : 'Lag simulation off', '#ffcf5c');
+  }
+  if (e.code === 'KeyM') toast(sfx.toggleMute() ? 'Sound off' : 'Sound on', '#ccc');
+});
+addEventListener('keyup', (e) => S.keys.delete(e.code));
+addEventListener('blur', () => { S.keys.clear(); S.mouse.down = false; });
+addEventListener('mousemove', (e) => { S.mouse.x = e.clientX; S.mouse.y = e.clientY; });
+$('game').addEventListener('mousedown', (e) => {
+  if (e.button === 0) S.mouse.down = true;
+  if (e.button === 2) S.dashQueued = true;
+});
+addEventListener('mouseup', (e) => { if (e.button === 0) S.mouse.down = false; });
+$('game').addEventListener('contextmenu', (e) => e.preventDefault());
+addEventListener('resize', () => renderer.resize());
+
+function sampleButtons() {
+  let b = 0;
+  for (const k of S.keys) b |= KEYMAP[k] || 0;
+  if (S.mouse.down) b |= BTN.FIRE;
+  if (S.dashQueued) { b |= BTN.DASH; S.dashQueued = false; }
+  return b;
+}
+
+// ---------------- prediction ----------------
+function fixedStep() {
+  const mw = renderer.screenToWorld(S.mouse.x, S.mouse.y);
+  S.aim = Math.atan2(mw.y - S.renderPos.y, mw.x - S.renderPos.x);
+  const input = { seq: ++S.seq, buttons: sampleButtons(), aim: S.aim };
+  net.sendInput(input);
+
+  if (S.predicted && S.myAlive) {
+    copyMotion(S.prev, S.predicted);
+    if (stepPlayer(S.predicted, input)) {
+      const b = createBullet(0, net.myId, S.predicted, 0);
+      S.localBullets.push({ x: b.x0, y: b.y0, ox: b.ox, oy: b.oy, angle: b.angle, life: BULLET_LIFE, fresh: true });
+      sfx.shoot();
+      renderer.recoil = 1;
+    }
+    if (S.predicted.dashCd === DASH_COOLDOWN) {
+      sfx.dash();
+      for (let i = 0; i < 14; i++) renderer.trail(S.predicted.x, S.predicted.y, Math.atan2(S.predicted.vy, S.predicted.vx), COLORS[S.color], true);
+    }
+    S.pending.push(input);
+    if (S.pending.length > 240) S.pending.shift();
+  }
+  stepLocalBullets();
+}
+
+function onSnapshot(snap) {
+  const me = snap.players.get(net.myId);
+  queueSnapshotEvents(snap);
+  trackRemoteBullets(snap);
+  if (!me) return;
+  const alive = (me.flags & PFLAG.ALIVE) !== 0;
+
+  if (alive && !S.myAlive) {
+    S.predicted = copyMotion(createPlayerState(), me);
+    S.prev = copyMotion(createPlayerState(), me);
+    S.pending = S.pending.filter((i) => i.seq > snap.ack);
+    S.offset = { x: 0, y: 0 };
+    S.snapCamera = true;
+  } else if (alive) {
+    // Reconciliation: rewind to the authoritative state the server acknowledged,
+    // then replay every input it has not processed yet.
+    S.pending = S.pending.filter((i) => i.seq > snap.ack);
+    const s = copyMotion(createPlayerState(), me);
+    for (const input of S.pending) stepPlayer(s, input);
+    const ex = S.predicted.x - s.x, ey = S.predicted.y - s.y;
+    const err = Math.hypot(ex, ey);
+    if (err > 0.5) { S.corrections++; S.lastError = err; }
+    if (err < 120) { S.offset.x += ex; S.offset.y += ey; } else { S.offset = { x: 0, y: 0 }; }
+    S.prev.x -= ex; S.prev.y -= ey;
+    copyMotion(S.predicted, s);
+  } else if (S.myAlive) {
+    S.deathPos = { ...S.renderPos };
+  }
+  S.myAlive = alive;
+}
+
+// ---------------- projectiles ----------------
+function stepLocalBullets() {
+  const step = BULLET_SPEED * DT;
+  S.localBullets = S.localBullets.filter((b) => {
+    const fx = b.fresh ? b.ox : b.x, fy = b.fresh ? b.oy : b.y;
+    const nx = b.fresh ? b.x : b.x + Math.cos(b.angle) * step;
+    const ny = b.fresh ? b.y : b.y + Math.sin(b.angle) * step;
+    b.fresh = false;
+    const tw = firstWallHit(fx, fy, nx, ny);
+    for (const [id, p] of S.shipPos) {
+      if (id === net.myId || !p.alive) continue;
+      const t = segmentCircle(fx, fy, nx, ny, p.x, p.y, PLAYER_RADIUS + BULLET_RADIUS);
+      if (t >= 0 && (tw < 0 || t < tw)) {
+        renderer.spark(fx + (nx - fx) * t, fy + (ny - fy) * t, '#ffffff', 5, 160);
+        return false;
+      }
+    }
+    if (tw >= 0) {
+      renderer.spark(fx + (nx - fx) * tw, fy + (ny - fy) * tw, COLORS[S.color], 7);
+      return false;
+    }
+    b.x = nx; b.y = ny;
+    return --b.life > 0;
+  });
+}
+
+function trackRemoteBullets(snap) {
+  const seen = new Set();
+  for (const b of snap.bullets) {
+    if (b.owner === net.myId) continue;
+    seen.add(b.id);
+    let rec = S.remoteBullets.get(b.id);
+    if (!rec || rec.spawnTick !== b.spawnTick) {
+      rec = { ...b, endTick: b.spawnTick + BULLET_LIFE, wall: null, removedAt: Infinity, sparked: false };
+      const end = bulletPos(b, rec.endTick);
+      const t = firstWallHit(b.x0, b.y0, end.x, end.y);
+      if (t >= 0) {
+        rec.endTick = b.spawnTick + t * BULLET_LIFE;
+        rec.wall = { x: b.x0 + (end.x - b.x0) * t, y: b.y0 + (end.y - b.y0) * t };
+      }
+      S.remoteBullets.set(b.id, rec);
+    }
+  }
+  for (const rec of S.remoteBullets.values()) {
+    if (!seen.has(rec.id) && rec.removedAt === Infinity) rec.removedAt = snap.tick;
+  }
+}
+
+function remoteBulletsAt(rt) {
+  const out = [];
+  for (const [id, rec] of S.remoteBullets) {
+    const end = Math.min(rec.endTick, rec.removedAt);
+    if (rt > end + 30) { S.remoteBullets.delete(id); continue; }
+    if (rt < rec.spawnTick) continue;
+    if (rt > end) {
+      if (rec.wall && !rec.sparked && rec.endTick <= rec.removedAt) {
+        rec.sparked = true;
+        renderer.spark(rec.wall.x, rec.wall.y, colorOf(rec.owner), 6);
+      }
+      continue;
+    }
+    const p = bulletPos(rec, rt);
+    out.push({ x: p.x, y: p.y, angle: rec.angle, color: colorOf(rec.owner) });
+  }
+  return out;
+}
+
+// ---------------- events ----------------
+function queueSnapshotEvents(snap) {
+  for (const e of snap.events) {
+    // Events about remote players play back on the interpolated timeline;
+    // anything that happens to us plays immediately.
+    e.tick = snap.tick - 2;
+    e.now = (e.type === EVT.HIT && e.target === net.myId) || (e.type === EVT.KILL && e.victim === net.myId)
+      || (e.type === EVT.PICKUP && e.player === net.myId) || (e.type === EVT.SPAWN && e.player === net.myId);
+    e.snap = snap;
+    S.events.push(e);
+  }
+}
+
+function playEvents(rt) {
+  S.events = S.events.filter((e) => {
+    if (!e.now && e.tick > rt) return true;
+    handleEvent(e);
+    return false;
+  });
+}
+
+function posOf(id, snap) {
+  if (id === net.myId && S.myAlive) return S.renderPos;
+  const p = S.shipPos.get(id) || snap?.players.get(id);
+  return p ? { x: p.x, y: p.y } : null;
+}
+
+function nameOf(id) { return net.roster.get(id)?.name ?? '???'; }
+function colorOf(id) { return COLORS[net.roster.get(id)?.color ?? 0]; }
+function nearFactor(x, y) { return Math.max(0, 1 - Math.hypot(x - renderer.cam.x, y - renderer.cam.y) / 1100); }
+
+function handleEvent(e) {
+  const me = net.myId;
+  if (e.type === EVT.HIT) {
+    renderer.spark(e.x, e.y, e.dmg ? colorOf(e.target) : '#ffffff', e.dmg ? 10 : 5);
+    if (e.attacker === me && e.dmg) {
+      renderer.hitFlash = 0.16;
+      renderer.damageText(e.x, e.y, String(e.dmg), '#ffffff');
+      sfx.hitMarker();
+    }
+    if (e.target === me && e.dmg) { renderer.hurt = 1; renderer.shake(7); sfx.hurt(); }
+  } else if (e.type === EVT.KILL) {
+    const p = posOf(e.victim, e.snap);
+    if (p) {
+      renderer.explosion(p.x, p.y, colorOf(e.victim));
+      const near = e.victim === me ? 1 : nearFactor(p.x, p.y);
+      renderer.shake(16 * near);
+      if (near > 0) sfx.explode(near);
+    }
+    feed(e.killer, e.victim);
+    if (e.killer === me) {
+      const streak = e.snap.players.get(me)?.streak ?? 0;
+      const label = streak >= 5 ? 'UNSTOPPABLE' : streak === 4 ? 'RAMPAGE' : streak === 3 ? 'TRIPLE' : streak === 2 ? 'DOUBLE' : '';
+      toast(`${label ? label + ' · ' : ''}ELIMINATED ${nameOf(e.victim)}`, colorOf(me));
+      sfx.kill();
+    }
+    if (e.victim === me) S.killerId = e.killer;
+  } else if (e.type === EVT.PICKUP) {
+    const pk = PICKUPS[e.index];
+    if (pk) renderer.spark(pk.x, pk.y, ['#5dff8f', '#6fd3ff', '#ffa53d'][pk.kind], 16, 220);
+    if (e.player === me && pk) {
+      sfx.pickup();
+      toast(pk.kind === PICKUP.HEALTH ? '+40 HULL' : pk.kind === PICKUP.SHIELD ? 'SHIELD CHARGED' : 'OVERDRIVE · DOUBLE FIRE RATE',
+        ['#5dff8f', '#6fd3ff', '#ffa53d'][pk.kind]);
+    }
+  } else if (e.type === EVT.SPAWN) {
+    const p = e.snap.players.get(e.player);
+    if (p) renderer.rings.push({ x: p.x, y: p.y, r: 60, max: 10, life: 0.4, total: 0.4, color: colorOf(e.player) });
+    if (e.player === me) sfx.spawn();
+  }
+}
+
+// ---------------- HUD ----------------
+let toastTimer = 0;
+function toast(text, color = '#fff') {
+  const el = $('toast');
+  el.textContent = text;
+  el.style.color = color;
+  el.classList.remove('show');
+  void el.offsetWidth;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 1800);
+}
+
+function feed(killer, victim) {
+  const row = document.createElement('div');
+  row.className = 'feed-row';
+  const k = document.createElement('span');
+  k.textContent = nameOf(killer);
+  k.style.color = colorOf(killer);
+  const v = document.createElement('span');
+  v.textContent = nameOf(victim);
+  v.style.color = colorOf(victim);
+  row.append(k, document.createTextNode(' ⟶ '), v);
+  if (killer === net.myId || victim === net.myId) row.classList.add('mine');
+  $('feed').prepend(row);
+  while ($('feed').children.length > 5) $('feed').lastChild.remove();
+  setTimeout(() => row.classList.add('fade'), 5000);
+  setTimeout(() => row.remove(), 5600);
+}
+
+let hudClock = 0;
+function updateHud(dt, rt) {
+  const snap = net.latest;
+  const me = snap?.players.get(net.myId);
+  if (!me) return;
+  const hp = S.myAlive ? me.hp : 0;
+  $('hp-fill').style.width = `${(hp / MAX_HP) * 100}%`;
+  $('hp-fill').classList.toggle('low', hp <= 35);
+  $('hp-text').textContent = hp;
+  $('shield-fill').style.width = `${(me.shield / MAX_SHIELD) * 100}%`;
+  const dashCd = S.predicted ? S.predicted.dashCd : 0;
+  $('dash').style.setProperty('--p', 1 - dashCd / DASH_COOLDOWN);
+  $('dash').classList.toggle('ready', dashCd === 0);
+  const od = S.predicted ? S.predicted.overdrive : 0;
+  $('overdrive').hidden = od <= 0;
+  $('od-time').textContent = (od / TICK_RATE).toFixed(1);
+
+  const dead = !S.myAlive;
+  $('death').hidden = !dead;
+  if (dead) {
+    $('killer').textContent = S.killerId ? nameOf(S.killerId) : '—';
+    $('killer').style.color = S.killerId ? colorOf(S.killerId) : '#fff';
+    $('respawn').textContent = Math.max(1, Math.ceil(me.respawn / TICK_RATE));
+  }
+
+  hudClock -= dt;
+  if (hudClock > 0) return;
+  hudClock = 0.25;
+  const rows = [...snap.players.values()].sort((a, b) => b.score - a.score || a.deaths - b.deaths);
+  $('board').innerHTML = '';
+  const head = document.createElement('div');
+  head.className = 'board-head';
+  head.innerHTML = '<span>PILOT</span><span>K</span><span>D</span>';
+  $('board').appendChild(head);
+  rows.forEach((p, i) => {
+    const r = document.createElement('div');
+    r.className = 'board-row' + (p.id === net.myId ? ' me' : '');
+    const name = document.createElement('span');
+    name.textContent = `${i + 1}. ${nameOf(p.id)}`;
+    name.style.color = colorOf(p.id);
+    const k = document.createElement('span'); k.textContent = p.score;
+    const d = document.createElement('span'); d.textContent = p.deaths;
+    r.append(name, k, d);
+    $('board').appendChild(r);
+  });
+  if (S.showStats) {
+    const buffer = snap.tick - rt;
+    $('netstats').textContent = [
+      `ping        ${Math.round(net.ping)} ms${net.fakeLag ? ` (incl. +${net.fakeLag} simulated)` : ''}`,
+      `snapshots   ${net.stats.snapRate}/s  ${net.stats.kbps.toFixed(1)} KB/s`,
+      `server tick ${snap.tick}`,
+      `interp buf  ${Math.round(buffer * TICK_MS)} ms`,
+      `unacked in  ${S.pending.length}`,
+      `corrections ${S.correctionRate}/s  last ${S.lastError.toFixed(1)} px`,
+      `bullets     ${S.localBullets.length} local / ${S.remoteBullets.size} remote`,
+      `particles   ${renderer.particles.length}`,
+      `fps         ${Math.round(fps)}`,
+    ].join('\n');
+  }
+}
+setInterval(() => { S.correctionRate = S.corrections; S.corrections = 0; }, 1000);
+
+// ---------------- frame loop ----------------
+let acc = 0;
+let lastFrame = performance.now();
+let fps = 60;
+
+function lerpAngle(a, b, t) {
+  let d = b - a;
+  while (d > Math.PI) d -= 2 * Math.PI;
+  while (d < -Math.PI) d += 2 * Math.PI;
+  return a + d * t;
+}
+
+function frame(now) {
+  const dt = Math.min(0.1, (now - lastFrame) / 1000);
+  lastFrame = now;
+  fps = fps * 0.95 + (dt > 0 ? 1 / dt : 60) * 0.05;
+
+  if (S.inGame && net.latest) {
+    acc += dt * 1000;
+    let steps = 0;
+    while (acc >= TICK_MS && steps < 5) { fixedStep(); acc -= TICK_MS; steps++; }
+    if (steps === 5) acc = 0;
+    renderGame(dt, acc / TICK_MS);
+  } else {
+    renderIdle(dt, now / 1000);
+  }
+  requestAnimationFrame(frame);
+}
+
+function renderGame(dt, alpha) {
+  const rt = net.serverTickNow() - INTERP_DELAY_TICKS;
+  const br = net.bracket(rt);
+  const ships = [];
+  S.shipPos.clear();
+
+  if (br) {
+    const ids = new Set([...br.a.players.keys(), ...br.b.players.keys()]);
+    for (const id of ids) {
+      if (id === net.myId) continue;
+      const pa = br.a.players.get(id) || br.b.players.get(id);
+      const pb = br.b.players.get(id) || pa;
+      const cur = br.t < 0.5 ? pa : pb;
+      let x, y;
+      if (Math.hypot(pb.x - pa.x, pb.y - pa.y) > 200) { x = pb.x; y = pb.y; }
+      else { x = pa.x + (pb.x - pa.x) * br.t; y = pa.y + (pb.y - pa.y) * br.t; }
+      if (br.ahead) { // brief extrapolation if snapshots are late
+        const k = Math.min(br.ahead, 6) * DT;
+        x += pb.vx * k; y += pb.vy * k;
+      }
+      const ship = {
+        id, x, y, aim: lerpAngle(pa.aim, pb.aim, br.t), vx: pb.vx, vy: pb.vy,
+        color: colorOf(id), name: nameOf(id), hp: cur.hp, shield: cur.shield,
+        alive: (cur.flags & PFLAG.ALIVE) !== 0, spawnShield: (cur.flags & PFLAG.SPAWN_SHIELD) !== 0,
+        overdrive: cur.overdrive > 0, dashing: cur.dashT > 0, isMe: false,
+      };
+      ships.push(ship);
+      S.shipPos.set(id, ship);
+    }
+  }
+
+  const meSnap = net.latest.players.get(net.myId);
+  if (S.myAlive && S.predicted) {
+    const k = Math.exp(-dt * 12);
+    S.offset.x *= k; S.offset.y *= k;
+    S.renderPos = {
+      x: S.prev.x + (S.predicted.x - S.prev.x) * alpha + S.offset.x,
+      y: S.prev.y + (S.predicted.y - S.prev.y) * alpha + S.offset.y,
+    };
+    const ship = {
+      id: net.myId, x: S.renderPos.x, y: S.renderPos.y, aim: S.aim, vx: S.predicted.vx, vy: S.predicted.vy,
+      color: COLORS[S.color], name: '', hp: meSnap?.hp ?? MAX_HP, shield: meSnap?.shield ?? 0, alive: true,
+      spawnShield: meSnap ? (meSnap.flags & PFLAG.SPAWN_SHIELD) !== 0 : false,
+      overdrive: S.predicted.overdrive > 0, dashing: S.predicted.dashT > 0, isMe: true,
+    };
+    ships.push(ship);
+    S.shipPos.set(net.myId, ship);
+  }
+
+  for (const s of ships) {
+    if (!s.alive) continue;
+    const speed = Math.hypot(s.vx, s.vy);
+    if (speed > 60 && Math.random() < (s.dashing ? 1 : 0.6)) {
+      renderer.trail(s.x, s.y, Math.atan2(s.vy, s.vx), s.overdrive ? '#ffa53d' : s.color, s.dashing);
+    }
+  }
+
+  playEvents(rt);
+
+  let cam = S.renderPos;
+  if (!S.myAlive) cam = S.shipPos.get(S.killerId)?.alive ? S.shipPos.get(S.killerId) : (S.deathPos || S.renderPos);
+
+  const bullets = remoteBulletsAt(rt);
+  for (const b of S.localBullets) bullets.push({ x: b.x, y: b.y, angle: b.angle, color: COLORS[S.color] });
+
+  const pickups = PICKUPS.map((p, i) => ({ ...p, active: (net.latest.pickupMask & (1 << i)) !== 0 }));
+
+  let ghosts = null;
+  if (S.showGhosts) {
+    ghosts = [...net.latest.players.values()].filter((p) => p.flags & PFLAG.ALIVE).map((p) => ({
+      x: p.x, y: p.y, color: p.id === net.myId ? '#ffffff' : '#ffcf5c', label: p.id === net.myId ? 'server (you)' : 'server',
+    }));
+  }
+
+  renderer.update(dt);
+  renderer.draw({
+    cam, dt, time: performance.now() / 1000, ships, bullets, pickups, ghosts,
+    mouse: S.mouse, showCrosshair: S.myAlive, snapCamera: S.snapCamera,
+  });
+  S.snapCamera = false;
+  renderer.drawMinimap(minimap, 180, ships, pickups);
+  updateHud(dt, rt);
+}
+
+// Lobby background: a slow drift over the empty arena.
+function renderIdle(dt, t) {
+  renderer.update(dt);
+  renderer.draw({
+    cam: { x: 1200 + Math.cos(t * 0.07) * 700, y: 1200 + Math.sin(t * 0.05) * 700 }, dt, time: t,
+    ships: [], bullets: [], pickups: PICKUPS.map((p) => ({ ...p, active: true })), showCrosshair: false,
+  });
+}
+
+requestAnimationFrame(frame);

@@ -1,0 +1,14 @@
+{
+  "name": "vector-arena",
+  "version": "1.0.0",
+  "description": "Real-time multiplayer browser arena shooter with a zero-dependency, server-authoritative Node.js backend.",
+  "type": "module",
+  "private": true,
+  "author": "Erich Dobre",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node server/index.js",
+    "test": "node --test"
+  }
+}
