@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#04050b">
   <title>Vector · Multiplayer Arena</title>
   <meta name="description" content="Real-time multiplayer neon arena shooter with server-authoritative netcode.">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
@@ -43,6 +44,11 @@
         <div><kbd>Mouse</kbd> aim · <kbd>Click</kbd> fire</div>
         <div><kbd>Space</kbd> / <kbd>Right-click</kbd> dash</div>
         <div><kbd>F3</kbd> net stats · <kbd>G</kbd> ghosts · <kbd>L</kbd> lag sim</div>
+        <div class="touch-only">On a phone: left thumb moves, right thumb aims and fires</div>
+      </div>
+      <div class="arsenal">
+        <span style="--c:#ff8a3d">SCATTER</span><span style="--c:#b07bff">RAILGUN</span><span style="--c:#ff4d4d">ROCKETS</span>
+        <small>Grab weapon crates · 4-minute rounds</small>
       </div>
     </section>
   </main>
@@ -52,7 +58,10 @@
       <div class="room-tag">ROOM <b id="room-code">----</b></div>
       <button id="copy-link" class="chip">Copy invite link</button>
       <button id="leave" class="chip">Leave</button>
+      <button id="music-btn" class="chip icon" title="Music (N)">♪</button>
     </div>
+
+    <div id="timer" class="timer">4:00</div>
 
     <div class="top-right">
       <div id="board" class="board"></div>
@@ -60,6 +69,7 @@
     </div>
 
     <div class="bottom">
+      <div id="weapon" class="weapon"><div id="weapon-name">BLASTER</div><div id="weapon-ammo">∞</div></div>
       <div id="dash" class="dash" title="Dash (Space)"><span>DASH</span></div>
       <div class="bars">
         <div class="bar hp"><div id="hp-fill" class="fill"></div><span id="hp-text">100</span></div>
@@ -70,7 +80,7 @@
 
     <canvas id="minimap" width="180" height="180"></canvas>
     <pre id="netstats" class="netstats" hidden></pre>
-    <div class="hint">F3 net stats · G server ghosts · L simulate lag · M mute</div>
+    <div class="hint">F3 net stats · G server ghosts · L simulate lag · N music · M mute · B bloom</div>
 
     <div id="death" class="death" hidden>
       <h2>ELIMINATED</h2>
@@ -78,6 +88,14 @@
       <p class="count">Respawning in <b id="respawn">3</b></p>
     </div>
     <div id="toast" class="toast"></div>
+    <div id="announce" class="announce"><div class="big"></div><div class="sub"></div></div>
+
+    <div id="podium" class="podium" hidden>
+      <h2 id="podium-title">ROUND OVER</h2>
+      <p id="podium-sub" class="podium-sub"></p>
+      <div id="podium-places" class="places"></div>
+      <p id="podium-next" class="next">Next round in 10</p>
+    </div>
   </div>
 
   <script type="module" src="main.js"></script>

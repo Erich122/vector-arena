@@ -1,11 +1,13 @@
 // One match: players, bots, bullets and pickups, simulated at a fixed tick.
 import {
-  MAX_HP, MAX_SHIELD, RESPAWN_TICKS, SPAWN_SHIELD_TICKS, OVERDRIVE_TICKS, BULLET_LIFE,
-  BULLET_DAMAGE, PLAYER_RADIUS, BULLET_RADIUS, PICKUP_RADIUS, PICKUP, PICKUP_RESPAWN,
+  MAX_HP, MAX_SHIELD, RESPAWN_TICKS, SPAWN_SHIELD_TICKS, OVERDRIVE_TICKS,
+  PLAYER_RADIUS, PICKUP_RADIUS, PICKUP, PICKUP_RESPAWN,
   HEALTH_AMOUNT, MIN_COMBATANTS, MAX_HUMANS_PER_ROOM, SNAPSHOT_EVERY, COLORS, NAME_MAX,
+  WEAPON, WEAPONS, SHOT, SHOTS, ROCKET_SPLASH, ROCKET_SPLASH_DAMAGE, ROCKET_KNOCKBACK, SELF_DAMAGE_SCALE,
+  ROUND_TICKS, INTERMISSION_TICKS, PHASE, TICK_RATE,
 } from '../shared/constants.js';
 import { SPAWNS, PICKUPS } from '../shared/map.js';
-import { createPlayerState, stepPlayer, createBullet, bulletPos, firstWallHit, segmentCircle } from '../shared/sim.js';
+import { createPlayerState, stepPlayer, shotsFor, railTrace, bulletPos, firstWallHit, segmentCircle } from '../shared/sim.js';
 import {
   MSG, EVT, PFLAG, decode, encodeWelcome, encodeRoster, encodeSnapshot, setSnapshotAck, encodePong,
 } from '../shared/protocol.js';
@@ -20,8 +22,10 @@ export function cleanName(raw) {
   return name || 'Pilot';
 }
 
+const randomWeapon = () => 1 + Math.floor(Math.random() * 3);
+
 export class Room {
-  constructor(code, { isPublic = false, minCombatants = MIN_COMBATANTS } = {}) {
+  constructor(code, { isPublic = false, minCombatants = MIN_COMBATANTS, roundTicks = ROUND_TICKS } = {}) {
     this.code = code;
     this.isPublic = isPublic;
     this.minCombatants = minCombatants;
@@ -31,7 +35,10 @@ export class Room {
     this.bullets = [];
     this.nextBulletId = 1;
     this.events = [];
-    this.pickups = PICKUPS.map((p, index) => ({ ...p, index, active: true, timer: 0 }));
+    this.pickups = PICKUPS.map((p, index) => ({ ...p, index, active: true, timer: 0, weapon: randomWeapon() }));
+    this.roundTicks = roundTicks;
+    this.phase = PHASE.PLAY;
+    this.phaseEnd = roundTicks;
     this.rosterDirty = true;
     this.emptySince = Date.now();
     this.stats = { bytesOut: 0 };
@@ -110,6 +117,9 @@ export class Room {
   // ---------- simulation ----------
   step() {
     this.tick++;
+    if (this.tick >= this.phaseEnd) {
+      if (this.phase === PHASE.PLAY) this.endRound(); else this.startRound();
+    }
     for (const p of this.players.values()) this.stepPlayer(p);
     this.stepBullets();
     this.stepPickups();
@@ -135,11 +145,64 @@ export class Room {
     }
   }
 
+  // ---------- rounds ----------
+  endRound() {
+    this.phase = PHASE.INTERMISSION;
+    this.phaseEnd = this.tick + INTERMISSION_TICKS;
+    let winner = null;
+    for (const p of this.players.values()) {
+      if (!winner || p.score > winner.score || (p.score === winner.score && p.deaths < winner.deaths)) winner = p;
+    }
+    this.events.push({ type: EVT.ROUND_END, winner: winner ? winner.id : 0 });
+  }
+
+  startRound() {
+    this.phase = PHASE.PLAY;
+    this.phaseEnd = this.tick + this.roundTicks;
+    this.bullets = [];
+    for (const pk of this.pickups) { pk.active = true; pk.timer = 0; pk.weapon = randomWeapon(); }
+    for (const p of this.players.values()) {
+      p.score = 0; p.deaths = 0; p.streak = 0;
+      p.alive = false; p.respawn = 1;
+    }
+    this.events.push({ type: EVT.ROUND_START });
+  }
+
   applyInput(p, input) {
-    if (stepPlayer(p.state, input)) {
-      const b = createBullet(this.nextBulletId, p.id, p.state, this.tick);
+    const w = stepPlayer(p.state, input);
+    if (w < 0) return;
+    if (w === WEAPON.RAIL) { this.fireRail(p); return; }
+    for (const shot of shotsFor(w, p.state)) {
+      this.bullets.push({ ...shot, id: this.nextBulletId, owner: p.id, spawnTick: this.tick });
       this.nextBulletId = (this.nextBulletId % 65535) + 1;
-      this.bullets.push(b);
+    }
+  }
+
+  fireRail(p) {
+    const targets = [];
+    for (const o of this.players.values()) if (o.alive) targets.push({ id: o.id, x: o.state.x, y: o.state.y, ref: o });
+    const r = railTrace(p.state, targets, p.id);
+    this.events.push({ type: EVT.RAIL, owner: p.id, x0: r.x0, y0: r.y0, x1: r.x1, y1: r.y1 });
+    if (r.victim) this.damage(r.victim.ref, p.id, r.x1, r.y1, WEAPONS[WEAPON.RAIL].damage);
+  }
+
+  explode(x, y, ownerId, direct) {
+    this.events.push({ type: EVT.EXPLODE, owner: ownerId, x, y });
+    for (const p of this.players.values()) {
+      if (!p.alive) continue;
+      let dx = p.state.x - x, dy = p.state.y - y;
+      const d = Math.hypot(dx, dy);
+      let k;
+      if (p === direct) k = 1;
+      else if (d < ROCKET_SPLASH + PLAYER_RADIUS) k = 1 - Math.max(0, d - PLAYER_RADIUS) / ROCKET_SPLASH;
+      else continue;
+      if (d > 0.01) { dx /= d; dy /= d; } else { dx = -Math.cos(p.state.aim); dy = -Math.sin(p.state.aim); }
+      p.state.vx += dx * ROCKET_KNOCKBACK * k;
+      p.state.vy += dy * ROCKET_KNOCKBACK * k;
+      p.state.dashT = Math.max(p.state.dashT, 10); // briefly airborne: no steering
+      let dmg = ROCKET_SPLASH_DAMAGE * k + (p === direct ? SHOTS[SHOT.ROCKET].damage : 0);
+      if (p.id === ownerId) dmg *= SELF_DAMAGE_SCALE;
+      this.damage(p, ownerId, p.state.x, p.state.y, Math.round(dmg));
     }
   }
 
@@ -167,28 +230,31 @@ export class Room {
     const keep = [];
     for (const b of this.bullets) {
       if (b.spawnTick === this.tick) { keep.push(b); continue; }
+      const def = SHOTS[b.kind];
       const from = b.spawnTick === this.tick - 1 ? { x: b.ox, y: b.oy } : bulletPos(b, this.tick - 1);
       const to = bulletPos(b, this.tick);
-      let hitT = firstWallHit(from.x, from.y, to.x, to.y);
+      let hitT = firstWallHit(from.x, from.y, to.x, to.y, def.radius);
       let victim = null;
       for (const p of this.players.values()) {
         if (!p.alive || p.id === b.owner) continue;
-        const t = segmentCircle(from.x, from.y, to.x, to.y, p.state.x, p.state.y, PLAYER_RADIUS + BULLET_RADIUS);
+        const t = segmentCircle(from.x, from.y, to.x, to.y, p.state.x, p.state.y, PLAYER_RADIUS + def.radius);
         if (t >= 0 && (hitT < 0 || t < hitT)) { hitT = t; victim = p; }
       }
-      if (victim) {
-        this.damage(victim, b.owner, from.x + (to.x - from.x) * hitT, from.y + (to.y - from.y) * hitT);
-      } else if (hitT < 0 && this.tick - b.spawnTick < BULLET_LIFE) {
-        keep.push(b);
-      }
+      const expired = this.tick - b.spawnTick >= def.life;
+      if (hitT < 0 && !expired) { keep.push(b); continue; }
+      const t = hitT < 0 ? 1 : hitT;
+      const x = from.x + (to.x - from.x) * t, y = from.y + (to.y - from.y) * t;
+      if (b.kind === SHOT.ROCKET) this.explode(x, y, b.owner, victim);
+      else if (victim) this.damage(victim, b.owner, x, y, def.damage);
     }
     this.bullets = keep;
   }
 
-  damage(victim, attackerId, x, y) {
+  damage(victim, attackerId, x, y, amount) {
+    if (this.phase !== PHASE.PLAY || !victim.alive) return;
     let dmg = 0;
     if (victim.spawnShield <= 0) {
-      dmg = BULLET_DAMAGE;
+      dmg = amount;
       const absorbed = Math.min(victim.shield, dmg);
       victim.shield -= absorbed;
       victim.hp -= dmg - absorbed;
@@ -202,7 +268,7 @@ export class Room {
       victim.streak = 0;
       victim.state.vx = victim.state.vy = 0;
       const killer = this.players.get(attackerId);
-      if (killer) { killer.score++; killer.streak++; }
+      if (killer && killer !== victim) { killer.score++; killer.streak++; }
       this.events.push({ type: EVT.KILL, killer: attackerId, victim: victim.id });
     }
   }
@@ -210,7 +276,7 @@ export class Room {
   stepPickups() {
     for (const pk of this.pickups) {
       if (!pk.active) {
-        if (--pk.timer <= 0) pk.active = true;
+        if (--pk.timer <= 0) { pk.active = true; pk.weapon = randomWeapon(); }
         continue;
       }
       for (const p of this.players.values()) {
@@ -221,6 +287,7 @@ export class Room {
         if (pk.kind === PICKUP.HEALTH) p.hp = Math.min(MAX_HP, p.hp + HEALTH_AMOUNT);
         if (pk.kind === PICKUP.SHIELD) p.shield = MAX_SHIELD;
         if (pk.kind === PICKUP.OVERDRIVE) p.state.overdrive = OVERDRIVE_TICKS;
+        if (pk.kind === PICKUP.WEAPON) { p.state.weapon = pk.weapon; p.state.ammo = WEAPONS[pk.weapon].ammo; p.state.fireCd = 0; }
         pk.active = false;
         pk.timer = PICKUP_RESPAWN[pk.kind];
         this.events.push({ type: EVT.PICKUP, player: p.id, index: pk.index });
@@ -240,13 +307,18 @@ export class Room {
         flags: (p.alive ? PFLAG.ALIVE : 0) | (p.spawnShield > 0 ? PFLAG.SPAWN_SHIELD : 0),
         dashT: s.dashT, dashCd: s.dashCd, fireCd: s.fireCd, overdrive: s.overdrive,
         respawn: p.alive ? 0 : Math.min(255, p.respawn),
-        score: p.score, deaths: p.deaths, streak: p.streak,
+        score: p.score, deaths: p.deaths, streak: p.streak, weapon: s.weapon, ammo: s.ammo,
       });
     }
     let pickupMask = 0;
-    for (const pk of this.pickups) if (pk.active) pickupMask |= 1 << pk.index;
+    const crates = [];
+    for (const pk of this.pickups) {
+      if (pk.active) pickupMask |= 1 << pk.index;
+      if (pk.kind === PICKUP.WEAPON) crates.push(pk.weapon);
+    }
     const events = this.events.splice(0, 255);
-    return encodeSnapshot({ tick: this.tick, players, bullets: this.bullets, pickupMask, events });
+    const timeLeft = Math.max(0, Math.ceil((this.phaseEnd - this.tick) / TICK_RATE));
+    return encodeSnapshot({ tick: this.tick, phase: this.phase, timeLeft, players, bullets: this.bullets, pickupMask, crates, events });
   }
 
   broadcast() {

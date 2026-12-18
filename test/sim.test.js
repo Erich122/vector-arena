@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { BTN, MAX_SPEED, PLAYER_RADIUS, FIRE_COOLDOWN, DASH_COOLDOWN, TICK_RATE } from '../shared/constants.js';
-import { createPlayerState, stepPlayer, segmentCircle, firstWallHit } from '../shared/sim.js';
+import { BTN, MAX_SPEED, PLAYER_RADIUS, FIRE_COOLDOWN, DASH_COOLDOWN, TICK_RATE, WEAPON, WEAPONS, SHOT } from '../shared/constants.js';
+import { createPlayerState, stepPlayer, segmentCircle, firstWallHit, shotsFor, railTrace } from '../shared/sim.js';
 import { WALLS } from '../shared/map.js';
 
 const run = (p, buttons, ticks, aim = 0) => {
   let shots = 0;
-  for (let i = 0; i < ticks; i++) if (stepPlayer(p, { buttons, aim })) shots++;
+  for (let i = 0; i < ticks; i++) if (stepPlayer(p, { buttons, aim }) >= 0) shots++;
   return shots;
 };
 
@@ -66,4 +66,36 @@ test('segment/circle and segment/wall intersection', () => {
   const t = firstWallHit(w.x - 100, w.y + w.h / 2, w.x + 10, w.y + w.h / 2);
   assert.ok(t > 0.85 && t < 0.92, `t=${t}`);
   assert.ok(firstWallHit(10, 10, -50, 10) >= 0, 'arena edge stops bullets');
+});
+
+test('special weapons use ammo, recoil and fall back to the blaster', () => {
+  const p = createPlayerState(1200, 1300);
+  p.weapon = WEAPON.SCATTER;
+  p.ammo = WEAPONS[WEAPON.SCATTER].ammo;
+  const shots = run(p, BTN.FIRE, 60 * 20, -Math.PI / 2);
+  assert.equal(p.weapon, WEAPON.BLASTER);
+  assert.ok(shots > WEAPONS[WEAPON.SCATTER].ammo, 'keeps firing the blaster once empty');
+  const q = createPlayerState(1200, 1300);
+  q.weapon = WEAPON.SCATTER; q.ammo = 3;
+  assert.equal(stepPlayer(q, { buttons: BTN.FIRE, aim: 0 }), WEAPON.SCATTER);
+  assert.ok(q.vx < -200, 'scatter recoil pushes the ship backwards');
+});
+
+test('scatter spread is deterministic and symmetric', () => {
+  const p = createPlayerState(500, 500);
+  p.aim = 1;
+  const a = shotsFor(WEAPON.SCATTER, p), b = shotsFor(WEAPON.SCATTER, p);
+  assert.deepEqual(a, b);
+  assert.equal(a.length, WEAPONS[WEAPON.SCATTER].pellets);
+  assert.ok(a.every((s) => s.kind === SHOT.PELLET));
+  assert.ok(Math.abs((a[0].angle + a.at(-1).angle) / 2 - 1) < 1e-9);
+});
+
+test('railgun hits the first ship in line and stops at walls', () => {
+  const p = createPlayerState(150, 1200); // aim right along y=1200
+  const near = { id: 2, x: 300, y: 1200 }, far = { id: 3, x: 380, y: 1200 };
+  assert.equal(railTrace(p, [far, near, { id: 1, x: 150, y: 1200 }], 1).victim, near);
+  const blocked = railTrace(p, [{ id: 4, x: 900, y: 1200 }], 1); // the wall at x=420 is in the way
+  assert.equal(blocked.victim, null);
+  assert.ok(blocked.x1 < 425);
 });

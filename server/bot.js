@@ -1,6 +1,6 @@
 // Bot brain. Produces the same {buttons, aim} input a human client would send,
 // so bots move through the exact same simulation code as players.
-import { BTN, BULLET_SPEED, MAX_HP, PICKUP } from '../shared/constants.js';
+import { BTN, MAX_HP, PICKUP, WEAPON, SHOT, SHOTS } from '../shared/constants.js';
 import { lineOfSight, findPath, NAV, NAV_W, NAV_H, cellCenter } from '../shared/map.js';
 
 const BOT_NAMES = ['Atlas', 'Nyx', 'Vega', 'Orion', 'Echo', 'Kairo', 'Lumen', 'Rift', 'Juno', 'Talon', 'Sable', 'Quill'];
@@ -115,11 +115,18 @@ export class Bot {
     let desired = this.aim;
     if (tVisible) {
       const d = Math.hypot(t.state.x - s.x, t.state.y - s.y);
-      const lead = d / BULLET_SPEED;
+      const w = s.weapon;
+      const shot = w === WEAPON.SCATTER ? SHOT.PELLET : w === WEAPON.ROCKET ? SHOT.ROCKET : SHOT.BOLT;
+      const lead = w === WEAPON.RAIL ? 0 : d / SHOTS[shot].speed;
       const ax = t.state.x + t.state.vx * lead, ay = t.state.y + t.state.vy * lead;
       this.noise = Math.max(-0.14, Math.min(0.14, this.noise + (Math.random() - 0.5) * 0.05));
-      desired = Math.atan2(ay - s.y, ax - s.x) + this.noise;
-      if (this.targetSeen > 14 && Math.abs(angleDiff(desired, this.aim)) < 0.2 && d < 820) buttons |= BTN.FIRE;
+      desired = Math.atan2(ay - s.y, ax - s.x) + this.noise * (w === WEAPON.RAIL ? 0.4 : 1);
+      const err = Math.abs(angleDiff(desired, this.aim));
+      const ok = w === WEAPON.SCATTER ? d < 380 && err < 0.3
+        : w === WEAPON.RAIL ? d < 1600 && err < 0.06
+        : w === WEAPON.ROCKET ? d < 900 && d > 150 && err < 0.15
+        : d < 820 && err < 0.2;
+      if (this.targetSeen > 14 && ok) buttons |= BTN.FIRE;
     } else if (len > 0.1) {
       desired = Math.atan2(dy, dx);
     }

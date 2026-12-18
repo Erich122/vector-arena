@@ -5,8 +5,8 @@ import { createGameServer } from '../server/index.js';
 import { acceptKey } from '../server/ws.js';
 import { Room } from '../server/room.js';
 import { Bot } from '../server/bot.js';
-import { MSG, PFLAG, decode, encodeJoin, encodeInput } from '../shared/protocol.js';
-import { BTN, MIN_COMBATANTS, PLAYER_RADIUS, ARENA_W, ARENA_H } from '../shared/constants.js';
+import { MSG, EVT, PFLAG, decode, encodeJoin, encodeInput } from '../shared/protocol.js';
+import { BTN, MIN_COMBATANTS, PLAYER_RADIUS, ARENA_W, ARENA_H, PHASE } from '../shared/constants.js';
 import { WALLS } from '../shared/map.js';
 
 let game, base, wsBase;
@@ -134,4 +134,30 @@ test('soak: 2 minutes of bot-only play stays valid and bots fight', () => {
   }
   const kills = [...room.players.values()].reduce((n, p) => n + p.score, 0);
   assert.ok(kills >= 5, `bots scored ${kills} kills in 2 minutes`);
+});
+
+test('rounds end with a winner, then reset scores and respawn everyone', () => {
+  const room = new Room('RND', { minCombatants: 6, roundTicks: 60 * 40 });
+  const seen = [];
+  const build = room.buildSnapshot.bind(room);
+  room.buildSnapshot = () => { seen.push(...room.events.map((e) => e.type)); return build(); };
+  for (let t = 0; t < 60 * 40 + 5; t++) room.step();
+  assert.equal(room.phase, PHASE.INTERMISSION);
+  assert.ok(seen.includes(EVT.ROUND_END));
+  for (let t = 0; t < 60 * 10 + 5; t++) room.step();
+  assert.equal(room.phase, PHASE.PLAY);
+  assert.ok(seen.includes(EVT.ROUND_START));
+  for (const p of room.players.values()) { assert.equal(p.score, 0); assert.ok(p.alive); }
+});
+
+test('rockets deal splash damage with knockback; own rockets hurt less', () => {
+  const room = new Room('RKT', { minCombatants: 0 });
+  const a = room.createPlayer({ name: 'A', color: 0 });
+  const b = room.createPlayer({ name: 'B', color: 1 });
+  room.step(); // both spawn
+  a.spawnShield = b.spawnShield = 0;
+  a.state.x = 1200; a.state.y = 300; b.state.x = 1260; b.state.y = 300;
+  room.explode(1230, 300, a.id, null);
+  assert.ok(b.hp < 100 && a.hp < 100 && a.hp > b.hp, `a=${a.hp} b=${b.hp}`);
+  assert.ok(b.state.vx > 300 && a.state.vx < -100, 'pushed apart');
 });

@@ -8,7 +8,7 @@ export const MSG = {
   WELCOME: 10, SNAPSHOT: 11, ROSTER: 12, PONG: 13, ERROR: 14,
 };
 
-export const EVT = { KILL: 1, HIT: 2, PICKUP: 3, SPAWN: 4 };
+export const EVT = { KILL: 1, HIT: 2, PICKUP: 3, SPAWN: 4, RAIL: 5, EXPLODE: 6, ROUND_END: 7, ROUND_START: 8 };
 export const PFLAG = { ALIVE: 1, SPAWN_SHIELD: 2 };
 
 const enc = new TextEncoder();
@@ -92,18 +92,20 @@ export function encodeRoster(players) {
 // differs per client, so it is patched in place at a fixed offset.
 export const SNAPSHOT_ACK_OFFSET = 5;
 
-export function encodeSnapshot({ tick, ack = 0, players, bullets, pickupMask, events }) {
-  const w = new Writer(1024).u8(MSG.SNAPSHOT).u32(tick).u32(ack);
+export function encodeSnapshot({ tick, ack = 0, phase = 0, timeLeft = 0, players, bullets, pickupMask, crates = [], events }) {
+  const w = new Writer(1024).u8(MSG.SNAPSHOT).u32(tick).u32(ack).u8(phase).u16(timeLeft);
   w.u8(players.length);
   for (const p of players) {
     w.u16(p.id).f32(p.x).f32(p.y).f32(p.vx).f32(p.vy).f32(p.aim)
       .u8(Math.max(0, Math.ceil(p.hp))).u8(Math.ceil(p.shield)).u8(p.flags)
       .u8(p.dashT).u8(p.dashCd).u8(p.fireCd).u16(p.overdrive).u8(p.respawn)
-      .u16(p.score).u16(p.deaths).u8(Math.min(255, p.streak));
+      .u16(p.score).u16(p.deaths).u8(Math.min(255, p.streak)).u8(p.weapon).u8(p.ammo);
   }
   w.u16(bullets.length);
-  for (const b of bullets) w.u16(b.id).u16(b.owner).f32(b.x0).f32(b.y0).f32(b.angle).u32(b.spawnTick);
+  for (const b of bullets) w.u16(b.id).u16(b.owner).u8(b.kind).f32(b.x0).f32(b.y0).f32(b.angle).u32(b.spawnTick);
   w.u16(pickupMask);
+  w.u8(crates.length);
+  for (const c of crates) w.u8(c);
   w.u8(events.length);
   for (const e of events) {
     w.u8(e.type);
@@ -111,6 +113,9 @@ export function encodeSnapshot({ tick, ack = 0, players, bullets, pickupMask, ev
     else if (e.type === EVT.HIT) w.u16(e.target).u16(e.attacker).u8(e.dmg).i16(Math.round(e.x)).i16(Math.round(e.y));
     else if (e.type === EVT.PICKUP) w.u16(e.player).u8(e.index);
     else if (e.type === EVT.SPAWN) w.u16(e.player);
+    else if (e.type === EVT.RAIL) w.u16(e.owner).i16(Math.round(e.x0)).i16(Math.round(e.y0)).i16(Math.round(e.x1)).i16(Math.round(e.y1));
+    else if (e.type === EVT.EXPLODE) w.u16(e.owner).i16(Math.round(e.x)).i16(Math.round(e.y));
+    else if (e.type === EVT.ROUND_END) w.u16(e.winner);
   }
   return w.done();
 }
@@ -137,7 +142,7 @@ export function decode(data) {
       return { type, players };
     }
     case MSG.SNAPSHOT: {
-      const tick = r.u32(), ack = r.u32();
+      const tick = r.u32(), ack = r.u32(), phase = r.u8(), timeLeft = r.u16();
       const np = r.u8();
       const players = [];
       for (let i = 0; i < np; i++) {
@@ -145,14 +150,18 @@ export function decode(data) {
           id: r.u16(), x: r.f32(), y: r.f32(), vx: r.f32(), vy: r.f32(), aim: r.f32(),
           hp: r.u8(), shield: r.u8(), flags: r.u8(), dashT: r.u8(), dashCd: r.u8(), fireCd: r.u8(),
           overdrive: r.u16(), respawn: r.u8(), score: r.u16(), deaths: r.u16(), streak: r.u8(),
+          weapon: r.u8(), ammo: r.u8(),
         });
       }
       const nb = r.u16();
       const bullets = [];
       for (let i = 0; i < nb; i++) {
-        bullets.push({ id: r.u16(), owner: r.u16(), x0: r.f32(), y0: r.f32(), angle: r.f32(), spawnTick: r.u32() });
+        bullets.push({ id: r.u16(), owner: r.u16(), kind: r.u8(), x0: r.f32(), y0: r.f32(), angle: r.f32(), spawnTick: r.u32() });
       }
       const pickupMask = r.u16();
+      const nc = r.u8();
+      const crates = [];
+      for (let i = 0; i < nc; i++) crates.push(r.u8());
       const ne = r.u8();
       const events = [];
       for (let i = 0; i < ne; i++) {
@@ -161,9 +170,13 @@ export function decode(data) {
         else if (et === EVT.HIT) events.push({ type: et, target: r.u16(), attacker: r.u16(), dmg: r.u8(), x: r.i16(), y: r.i16() });
         else if (et === EVT.PICKUP) events.push({ type: et, player: r.u16(), index: r.u8() });
         else if (et === EVT.SPAWN) events.push({ type: et, player: r.u16() });
+        else if (et === EVT.RAIL) events.push({ type: et, owner: r.u16(), x0: r.i16(), y0: r.i16(), x1: r.i16(), y1: r.i16() });
+        else if (et === EVT.EXPLODE) events.push({ type: et, owner: r.u16(), x: r.i16(), y: r.i16() });
+        else if (et === EVT.ROUND_END) events.push({ type: et, winner: r.u16() });
+        else if (et === EVT.ROUND_START) events.push({ type: et });
         else throw new Error(`unknown event ${et}`);
       }
-      return { type, tick, ack, players, bullets, pickupMask, events };
+      return { type, tick, ack, phase, timeLeft, players, bullets, pickupMask, crates, events };
     }
     default:
       throw new Error(`unknown message type ${type}`);

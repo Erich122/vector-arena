@@ -50,6 +50,7 @@ export const PICKUPS = [
   ...mirrorPoints([{ x: 1200, y: 600, kind: PICKUP.SHIELD }]).filter((p) => p.x === 1200),
   ...mirrorPoints([{ x: 600, y: 1200, kind: PICKUP.SHIELD }]).filter((p) => p.y === 1200),
   { x: 1200, y: 1200, kind: PICKUP.OVERDRIVE },
+  ...mirrorPoints([{ x: 880, y: 880, kind: PICKUP.WEAPON }]),
 ];
 
 export function pointInWalls(x, y, pad = 0) {

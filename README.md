@@ -7,11 +7,28 @@ A real-time multiplayer top-down shooter that runs in the browser. The game serv
 ![Vector gameplay](docs/demo.gif)
 
 <table><tr>
-<td><img src="docs/gameplay.png" alt="Combat with damage numbers"></td>
+<td><img src="docs/gameplay.png" alt="Railgun hit with bloom"></td>
+<td><img src="docs/podium.png" alt="End-of-round podium"></td>
+</tr><tr>
+<td><img src="docs/mobile.png" alt="Twin-stick touch controls on a phone"></td>
 <td><img src="docs/lobby.png" alt="Lobby"></td>
 </tr></table>
 
-Up to 8 players per room fly neon ships around a symmetric arena, dash through fire and fight over health, shield and overdrive pickups. Bots join automatically and use A* to navigate, so the game is playable solo.
+Up to 8 players per room fly neon ships around a symmetric arena, dash through fire and fight over weapon crates, health, shields and overdrive in 4-minute rounds. Bots join automatically and use A* to navigate, so the game is playable solo. It runs on desktop and on phones, where it uses twin-stick touch controls.
+
+## Features
+
+- **Weapons:** an infinite blaster, plus crates that hold one of three heavier guns:
+  | Weapon | Ammo | Behaviour |
+  | --- | --- | --- |
+  | **Scatter** | 10 | Seven pellets in a fixed spread. The recoil can launch you backwards ("scatter-jumping"). |
+  | **Railgun** | 5 | Instant hitscan beam that deals 65 damage. |
+  | **Rockets** | 6 | Slow projectile with splash damage and knockback. Your own rockets hurt you at 35 % strength. |
+- **Rounds:** 4-minute matches with a live timer and an animated podium for the top three, then a 10-second break before scores reset.
+- **Announcer:** messages like FIRST BLOOD, DOUBLE/TRIPLE/MULTI KILL, KILLING SPREE, RAMPAGE and GODLIKE.
+- **Effects:** a real-time bloom post-process, ships that shatter into line fragments, white hit flashes, red arcs showing which direction damage came from, screen shake, muzzle flashes, rocket trails, railgun beams and a parallax starfield. All of it is drawn in code, with no image assets.
+- **Sound:** a synthwave soundtrack (bass, arpeggio with feedback delay, drums) and every sound effect are synthesised with the Web Audio API at runtime, so there are no audio files.
+- **Mobile:** floating twin-stick touch controls. The left thumb moves, the right thumb aims and fires, and a button dashes.
 
 ## Run
 
@@ -38,7 +55,8 @@ Run the test suite with `npm test`.
 | F3 | Network stats overlay |
 | G | Draw the raw server positions ("ghosts") over the smoothed ones |
 | L | Simulate extra latency: +100, +200 or +300 ms round trip |
-| M | Mute |
+| N / M / B | Music / all sound / bloom on or off |
+| Touch | Left thumb moves, right thumb aims and fires, DASH button |
 
 Use **L** and **G** together to see the netcode at work. Your ship still responds instantly with 300 ms of added lag, while its server ghost trails behind.
 
@@ -62,7 +80,8 @@ sequenceDiagram
 - **Shared deterministic simulation.** `shared/sim.js` runs on both sides. The server uses it as the authority, and the client runs the same code to predict its own ship. Because the simulation is deterministic, the replay after every snapshot usually lands exactly where the prediction was. In testing, the F3 overlay showed `corrections 0/s` even with 200 ms of simulated lag.
 - **Client-side prediction and reconciliation.** Inputs are applied locally right away and kept until the server acknowledges them. Each snapshot carries the last input sequence the server processed. The client resets to that state and replays the inputs that are still pending. Any leftover error is blended out visually rather than snapped.
 - **Entity interpolation.** Remote ships are drawn about 100 ms behind the estimated server clock, between the two snapshots that bracket that time. If a snapshot is late, ships extrapolate briefly. Teleports such as respawns are detected and snapped.
-- **Analytic projectiles.** A bullet is fully defined by its origin, angle and spawn tick, so clients can place it at any moment and compute its wall impact in advance. Your own shots are predicted locally for instant feedback, and damage numbers only appear when the server confirms the hit.
+- **Analytic projectiles.** A projectile is fully defined by its kind, origin, angle and spawn tick, so clients can place it at any moment and compute its wall impact in advance. Your own shots are predicted locally for instant feedback: scatter spread is fixed rather than random, railgun beams are traced against the ships you see, and your rockets explode on your screen right away. Damage numbers only appear when the server confirms the hit.
+- **Predicted weapons.** Ammo, cooldowns and recoil live in the shared simulation, so switching weapons, running out of ammo and scatter-jumping are all predicted without a round trip.
 - **Binary protocol.** `shared/protocol.js` uses typed DataView encoding. A full snapshot with 8 ships and a screen full of bullets averages about **0.5 KB**, roughly 5–10 KB/s per client at 20 snapshots/s. The server encodes each snapshot once per room and patches only the 4-byte per-client ack field in place.
 - **Cheat and abuse resistance.** A token bucket admits one input per tick on average, so a client with a sped-up clock can't move faster. Message size and input queue length are capped. Names are sanitised. Clients that fall behind (socket buffer over 256 KB) have snapshots skipped instead of queued.
 - **Windows-proof timing.** Node's timers are coarse on Windows (about 15.6 ms), so the game loop measures real elapsed time and runs as many fixed 1/60 s ticks as are due.
@@ -76,8 +95,8 @@ This is a minimal implementation of RFC 6455: the upgrade handshake (`Sec-WebSoc
 Bots generate exactly the same input packets as a human player, so they can't cheat. Each bot:
 
 - Finds paths with **A*** on a 50 px navigation grid (binary heap, 8-way, no corner cutting) and smooths them by skipping to the farthest waypoint in line of sight.
-- Chooses between hunting, circle-strafing at a preferred range, fetching health when low, collecting power-ups and wandering.
-- Leads its shots using the target's velocity. Aim noise, limited turn speed and a reaction delay keep bots beatable.
+- Chooses between hunting, circle-strafing at a preferred range, fetching health when low, collecting weapons and power-ups, and wandering.
+- Leads its shots using the target's velocity and each weapon's projectile speed. It only fires the scatter gun up close and only fires the railgun when its aim is precise. Aim noise, limited turn speed and a reaction delay keep bots beatable.
 
 ## Performance
 
@@ -85,9 +104,9 @@ Measured on a 2-vCPU cloud VM:
 
 | | |
 | --- | --- |
-| Server tick, 8 ships with A* bots | **~43 µs** (0.26 % of the 16.7 ms tick budget) |
-| Snapshot size | ~514 B average, ~860 B peak |
-| Client | 60 fps Canvas 2D; glow sprites are cached, walls built once as a `Path2D` |
+| Server tick, 8 ships with A* bots and all weapons | **~47 µs** (0.3 % of the 16.7 ms tick budget) |
+| Snapshot size | ~530 B average, ~830 B peak |
+| Client | 60 fps Canvas 2D with quarter-resolution bloom; glow sprites are cached, walls built once as a `Path2D`, and bloom turns itself off on slow devices |
 
 ## Project layout
 
@@ -106,8 +125,9 @@ client/
   main.js      Input, prediction/reconciliation, interpolation, events, HUD
   net.js       Connection, clock sync, snapshot buffer, latency simulator
   render.js    Neon Canvas renderer, particles, screen shake, minimap
-  audio.js     Procedural Web Audio sound effects (no audio files)
-test/          node:test suites (19 tests)
+  audio.js     Procedural Web Audio sound effects and synthwave soundtrack
+  touch.js     Floating twin-stick touch controls
+test/          node:test suites (24 tests)
 ```
 
 ## Tests
@@ -115,10 +135,11 @@ test/          node:test suites (19 tests)
 `npm test` runs these suites with the built-in `node:test` runner, with no test framework installed:
 
 - **Protocol:** round-trips of every message type, ack patching, rejection of truncated messages.
-- **Simulation:** speed limits, ships never ending up inside walls (every wall, six directions, with dashes), determinism over 600 random inputs, fire rate and dash cooldowns, intersection maths.
+- **Simulation:** speed limits, ships never ending up inside walls (every wall, six directions, with dashes), determinism over 600 random inputs, fire rate and dash cooldowns, intersection maths, weapon ammo and recoil, deterministic scatter spread, and railgun traces that stop at walls.
 - **Map:** spawns and pickups are clear of walls, no sealed-off areas, and A* paths never cross a wall.
 - **Server integration:** real WebSocket clients join rooms, move under server authority, get errors for missing rooms, share private rooms and are rejected when they send malformed frames. The suite also checks path traversal and the RFC handshake test vector.
-- **Soak test:** two simulated minutes of an 8-bot match. Every ship is checked every tick for valid, wall-free positions, and the bots have to score kills.
+- **Gameplay:** rocket splash damage and knockback, reduced self-damage, and rounds that end with a winner, then reset scores and respawn everyone.
+- **Soak test:** two simulated minutes of an 8-bot match with every weapon in play. Every ship is checked every tick for valid, wall-free positions, and the bots have to score kills.
 
 ## Deploy
 
@@ -132,7 +153,6 @@ docker build -t vector . && docker run -p 8080:8080 vector
 
 - **No lag compensation for hits.** You aim at remote ships about 100 ms in the past, and the server tests bullets against present positions. At high ping you have to lead your shots a little. The next step is server-side rewind: keep a short history of positions and test each bullet against where the shooter saw the target.
 - Snapshots are full state rather than delta-compressed. At this size that is a reasonable trade, but delta compression against the last acknowledged snapshot would cut bandwidth by roughly 3–4×.
-- Desktop only (mouse and keyboard).
 
 ## Licence
 
